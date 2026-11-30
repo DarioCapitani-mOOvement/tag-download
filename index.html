@@ -162,6 +162,7 @@
   .dev .u-legend { font-size: 0.8rem; color: var(--text); }
   .dev .chart-note { color: var(--muted); font-size: 0.8rem; margin-bottom: 8px; }
   .table-wrap { max-height: 320px; overflow: auto; margin-top: 8px; }
+  .table-wrap tr.sync-row td { color: var(--accent); font-weight: 600; }
   .dev table { border-collapse: collapse; width: 100%; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
   .dev th, .dev td { padding: 4px 6px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
   .dev th { position: sticky; top: 0; background: var(--card); color: var(--muted); font-weight: 600; }
@@ -235,7 +236,9 @@
       Zoom: drag across the graph, pinch (trackpad or phone), Ctrl + wheel, or the − / + buttons.
       Scroll: the slider, a sideways swipe, Shift + wheel, or one finger sideways on a phone.
       The line breaks where samples are missing.
-      Dashed lines are reboots: the clock restarts there, so the time between them is unknown (drawn as 60 s).
+      Dashed red lines are reboots, dotted blue lines time syncs (each connect from this page sets the tag's clock).
+      If every boot in the log has a sync, the graph is in real time and the gaps are the time the tag was off;
+      otherwise boots are drawn 60 s apart, because the time between them is unknown.
     </div>
     <div id="chart"></div>
     <div class="dev-row pan-row" id="panRow" hidden>
@@ -271,6 +274,7 @@ const SERVICE_UUID  = "12345678-1234-5678-1234-56789abcdef1";   // tag service
 const STATUS_UUID   = "12345678-1234-5678-1234-56789abcdef7";   // ACK notifications
 const DOWNLOAD_UUID = "12345678-1234-5678-1234-56789abcdef8";   // subscribe = tag streams its log
 const RESET_UUID    = "12345678-1234-5678-1234-56789abcdef9";   // write 0x01 = clear log
+const TIME_UUID     = "12345678-1234-5678-1234-56789abcdefa";   // write i64 LE = Unix time in ms
 const SETTING_RESET_LOG = 5;
 const RESET_LOG_MAGIC   = 0x01;
 const DATALOG_MAGIC     = 0xCAFEBABE;
@@ -355,6 +359,7 @@ async function connect() {
     service = await server.getPrimaryService(SERVICE_UUID);
     downloadedThisConnection = false;
     log("Connected, service found");
+    await syncTime();
     setStatus("Connected.", "ok");
   } catch (e) {
     if (e.name === "NotFoundError") {
@@ -367,6 +372,23 @@ async function connect() {
     service = null;
   } finally {
     busy = false; updateButtons();
+  }
+}
+
+/* Gives the tag this device's clock (Unix time in ms, i64 little-endian). The
+ * tag logs it as a sync record, which lets the decoder put that boot's data in
+ * real time. Done on every connect, before any download, so the sync record
+ * is in the download too. Older firmware has no time characteristic: skipped. */
+async function syncTime() {
+  try {
+    const ch = await service.getCharacteristic(TIME_UUID);
+    const buf = new DataView(new ArrayBuffer(8));
+    const now = Date.now();
+    buf.setBigInt64(0, BigInt(now), true);
+    await ch.writeValueWithResponse(buf.buffer);
+    log(`Time sync sent: ${new Date(now).toLocaleString()}`);
+  } catch (e) {
+    log(`Time sync not sent (${e.name}: ${e.message}); older firmware?`);
   }
 }
 
@@ -613,8 +635,11 @@ async function deleteLog() {
  * count unknown), u8 failed_writes, u8 restarted, u8 num_samples), an MSB-first
  * bitstream (first sample x,y,z as 16 bits each, then num_samples-1 zigzag
  * 12-bit-wrap deltas per axis at wx/wy/wz bits), 0xFF padding to a multiple
- * of 16. Samples are 80 ms apart (12.5 Hz); scale 0-3 = +-2/4/8/16 g. A probe
- * dump ends with F0 0D BA BE x4; a download just ends. */
+ * of 16. Samples are 80 ms apart (12.5 Hz); scale 0-3 = +-2/4/8/16 g.
+ * Type 15 in the top 4 bits of widths is a 16-byte sync record instead: u32
+ * uptime ms, u16 0xFFFF, u16 length 16, u16 0xF000, u48 Unix time in ms, both
+ * taken when a client set the time. It gives that boot's records real time.
+ * A probe dump ends with F0 0D BA BE x4; a download just ends. */
 // DECODER-BEGIN
 const END_MARKER = [0xF0, 0x0D, 0xBA, 0xBE, 0xF0, 0x0D, 0xBA, 0xBE,
                     0xF0, 0x0D, 0xBA, 0xBE, 0xF0, 0x0D, 0xBA, 0xBE];
@@ -628,6 +653,7 @@ const SCALES = {
 };
 const PERIOD_MS = 80;
 const OVERRUN = 0xFF;
+const TYPE_SYNC = 15;
 /* Time of sample i in a record, in s: the first is at the timestamp */
 function sampleTime(b, i) { return (b.timestamp_ms + i * b.period_ms) / 1000; }
 const BURST_HEADER_SIZE = 14;
@@ -673,7 +699,23 @@ function decodeLog(bytes) {
     boot_count: dv.getUint16(12, true), version: dv.getUint8(14), session: dv.getUint8(15),
   };
   const bursts = [];
+  const syncs = [];
+  const items = [];          /* bursts and syncs in log order, for the table */
   const notes = [];
+  /* Boot index: uptime restarts at every boot, so a new boot starts where the
+   * timestamp jumps back, or at a 'restarted' data record (unless that boot
+   * already started, e.g. with a sync record just before it). A small step back
+   * is not a reboot: a data record stamps its FIRST sample, a few seconds
+   * before it was written, so one written just after a sync record has an
+   * earlier timestamp than the sync. */
+  const BOOT_SLACK_MS = 10000;
+  let boot = 0, lastTs = null, dataInBoot = 0;
+  const bootOf = (ts, restarted) => {
+    if (lastTs !== null && ts < lastTs - BOOT_SLACK_MS) { boot++; dataInBoot = 0; lastTs = null; }
+    else if (restarted && dataInBoot > 0) { boot++; dataInBoot = 0; lastTs = null; }
+    lastTs = lastTs === null ? ts : Math.max(lastTs, ts);
+    return boot;
+  };
   let off = 16;
   while (off < len) {
     const rem = Math.min(16, len - off);
@@ -689,6 +731,14 @@ function decodeLog(bytes) {
     if (off + length > len) {
       notes.push(`record seq ${seq} at offset ${off} is cut short (${len - off} of ${length} bytes), ignored`); break;
     }
+    if ((widths >> 12) === TYPE_SYNC) {
+      if (length !== 16) { notes.push(`sync record at offset ${off} has length ${length}, stopped`); break; }
+      const unix_ms = dv.getUint32(off + 10, true) + dv.getUint16(off + 14, true) * 2 ** 32;
+      const sy = { kind: "sync", offset: off, uptime_ms: ts, unix_ms, boot: bootOf(ts, false) };
+      syncs.push(sy); items.push(sy);
+      off += length;
+      continue;
+    }
     const w = [widths & 0xF, (widths >> 4) & 0xF, (widths >> 8) & 0xF];
     const scale = widths >> 12, sc = SCALES[scale];
     if (!sc) { notes.push(`record seq ${seq} at offset ${off} has unknown scale/layout ${scale}, stopped`); break; }
@@ -698,24 +748,43 @@ function decodeLog(bytes) {
     if (need > length) {
       notes.push(`record seq ${seq} at offset ${off}: ${n} samples at widths ${w.join("/")} need ${need} B but length is ${length}, stopped`); break;
     }
-    bursts.push({
-      offset: off, timestamp_ms: ts, sequence: seq, length, widths: w,
+    const restarted = dv.getUint8(off + 12) === 0xFF;
+    const b = {
+      kind: "data", offset: off, timestamp_ms: ts, sequence: seq, length, widths: w,
       scale, g: sc.g, n, period_ms: PERIOD_MS, mg: sc.mg,
       failed_reads: dv.getUint8(off + 10), failed_writes: dv.getUint8(off + 11),
-      restarted: dv.getUint8(off + 12) === 0xFF,
+      restarted, boot: bootOf(ts, restarted),
       samples: decodeBurst(bytes, off + BURST_HEADER_SIZE, w, n),
-    });
+    };
+    dataInBoot++;
+    bursts.push(b); items.push(b);
     off += length;
   }
-  /* Boot index per record: timestamps restart at every boot */
-  let boot = 0, lastTs = null;
-  bursts.forEach((b, i) => {
-    if (i > 0 && (b.restarted || b.timestamp_ms < lastTs)) boot++;
-    b.boot = boot;
-    lastTs = b.timestamp_ms;
-  });
-  return { header, bursts, notes };
+
+  /* Per boot: its data span and its syncs. With one sync, real time is
+   * unix + (t - uptime); with two or more, the first and last also give the
+   * tag clock's drift, so times in between and around are corrected for it. */
+  const boots = [];
+  for (let k = 0; k <= boot; k++) boots.push({ boot: k, syncs: [], first_ms: null, last_ms: null });
+  for (const b of bursts) {
+    const bt = boots[b.boot];
+    if (bt.first_ms === null) bt.first_ms = b.timestamp_ms;
+    bt.last_ms = b.timestamp_ms + (b.n - 1) * b.period_ms;
+  }
+  for (const sy of syncs) boots[sy.boot].syncs.push(sy);
+  for (const bt of boots) {
+    const ss = bt.syncs.slice().sort((a, b) => a.uptime_ms - b.uptime_ms);
+    if (!ss.length) { bt.wall = null; continue; }
+    const a = ss[0], z = ss[ss.length - 1];
+    const rate = z.uptime_ms > a.uptime_ms ? (z.unix_ms - a.unix_ms) / (z.uptime_ms - a.uptime_ms) : 1;
+    bt.drift_ppm = ss.length > 1 ? (rate - 1) * 1e6 : null;
+    bt.wall = (t) => a.unix_ms + (t - a.uptime_ms) * rate;   /* uptime ms -> Unix ms */
+  }
+  return { header, bursts, syncs, items, boots, notes };
 }
+
+/* Unix ms of uptime t in a boot, or null if that boot was never synced */
+function wallMs(boots, boot, t) { const bt = boots[boot]; return bt && bt.wall ? bt.wall(t) : null; }
 // DECODER-END
 
 /* What the log says about the range, for the summary and file names */
@@ -831,7 +900,7 @@ async function devRender() {
     $("chartNote").hidden = true;
     return;
   }
-  const { header, bursts, notes } = devDecoded;
+  const { header, bursts, syncs, items, boots: bootInfo, notes } = devDecoded;
 
   /* Summary */
   let lost = 0, overruns = 0;
@@ -856,44 +925,90 @@ async function devRender() {
     `\nLost samples: ${lost} counted` + (overruns ? `, plus ${overruns} FIFO overrun(s) (count unknown)` : "") +
     (bursts.length ? `\n${range.text}` : "") +
     (gaps.length ? `\nSequence gaps (lost records): ${gaps.join(", ")}` : "") +
+    `\n${describeBoots(bootInfo, syncs)}` +
     (notes.length ? `\nNote: ${notes.join("; ")}` : "");
 
   /* Table */
-  const rows = bursts.map((b) =>
-    `<tr><td>${b.boot}</td><td>${b.sequence}</td><td>${(b.timestamp_ms / 1000).toFixed(2)}</td><td>${b.n}</td><td>${b.length}</td>` +
-    `<td>${b.widths.join("/")}</td><td>${b.failed_reads === OVERRUN ? "overrun" : b.failed_reads}</td>` +
-    `<td>${b.failed_writes}</td><td>${b.restarted ? "yes" : ""}</td></tr>`).join("");
+  const clockCell = (boot, t) => { const w = wallMs(bootInfo, boot, t); return w === null ? "" : fmtClock(w); };
+  const rows = items.map((b) => b.kind === "sync"
+    ? `<tr class="sync-row"><td>${b.boot}</td><td>sync</td><td>${(b.uptime_ms / 1000).toFixed(2)}</td>` +
+      `<td>${fmtClock(b.unix_ms)}</td><td colspan="6">time set by a phone/PC: ${new Date(b.unix_ms).toLocaleString()}</td></tr>`
+    : `<tr><td>${b.boot}</td><td>${b.sequence}</td><td>${(b.timestamp_ms / 1000).toFixed(2)}</td><td>${clockCell(b.boot, b.timestamp_ms)}</td>` +
+      `<td>${b.n}</td><td>${b.length}</td>` +
+      `<td>${b.widths.join("/")}</td><td>${b.failed_reads === OVERRUN ? "overrun" : b.failed_reads}</td>` +
+      `<td>${b.failed_writes}</td><td>${b.restarted ? "yes" : ""}</td></tr>`).join("");
   $("devTable").innerHTML =
-    `<table><thead><tr><th>boot</th><th>seq</th><th>t (s)</th><th>n</th><th>bytes</th><th>widths</th><th>lost</th><th>wr</th><th>restart</th></tr></thead>` +
+    `<table><thead><tr><th>boot</th><th>seq</th><th>t (s)</th><th>clock</th><th>n</th><th>bytes</th><th>widths</th><th>lost</th><th>wr</th><th>restart</th></tr></thead>` +
     `<tbody>${rows}</tbody></table>`;
-  $("devTableSummary").textContent = `Records (${bursts.length})`;
+  $("devTableSummary").textContent = `Records (${bursts.length}` + (syncs.length ? `, ${syncs.length} time sync(s))` : ")");
   $("devTableWrap").hidden = false;
   $("devCsv").disabled = bursts.length === 0;
 
   /* Graph */
   try { await loadUPlot(); } catch (e) { log(e.message); return; }
   const unit = currentUnit();
-  devDrawChart(bursts, g, unit);
+  devDrawChart(bursts, syncs, bootInfo, unit);
 }
 
-function devDrawChart(bursts, g, unit) {
-  /* x: seconds. Within a boot it's the log's clock; after a reboot the clock
-   * restarts, so the next boot is placed 60 s after the last burst and marked. */
+/* hh:mm:ss.cc in local time (the day is in the boot summary) */
+function fmtClock(ms) {
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], { hour12: false }) + "." + String(Math.floor(d.getMilliseconds() / 10)).padStart(2, "0");
+}
+function fmtDateTime(ms) { return new Date(ms).toLocaleString([], { hour12: false }); }
+function fmtDur(s) {
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h ? `${h} h ${m} min` : m ? `${m} min ${r} s` : `${r} s`;
+}
+
+/* One line per boot: when it ran (real time if synced), and how long the tag
+ * was off between two synced boots */
+function describeBoots(boots, syncs) {
+  if (!boots.length) return "";
+  const lines = [syncs.length ? `Time syncs: ${syncs.length}` : "No time syncs in this log: times are seconds since each boot"];
+  boots.forEach((bt, k) => {
+    const span = bt.first_ms === null ? null : (bt.last_ms - bt.first_ms) / 1000;
+    if (bt.wall) {
+      const on = bt.wall(0);
+      lines.push(`Boot ${k}: switched on ${fmtDateTime(on)}` +
+        (span !== null ? `, data ${fmtClock(bt.wall(bt.first_ms))} → ${fmtClock(bt.wall(bt.last_ms))} (${fmtDur(span)})` : ", no data") +
+        `, ${bt.syncs.length} sync(s)` + (bt.drift_ppm != null ? `, tag clock ${bt.drift_ppm >= 0 ? "+" : ""}${bt.drift_ppm.toFixed(0)} ppm` : ""));
+    } else {
+      lines.push(`Boot ${k}: not synced` + (span !== null ? `, ${fmtDur(span)} of data` : ", no data"));
+    }
+    const next = boots[k + 1];
+    if (next && bt.wall && next.wall && bt.last_ms !== null) {
+      lines.push(`  off for about ${fmtDur((next.wall(0) - bt.wall(bt.last_ms)) / 1000)} before boot ${k + 1}`);
+    }
+  });
+  return lines.join("\n");
+}
+
+function devDrawChart(bursts, syncs, boots, unit) {
+  /* x in seconds. If every boot with data was synced, x is real time (Unix s)
+   * and the gaps between boots are the real time the tag was off. Otherwise x
+   * is the log's own clock: it restarts at every boot, so the next boot is
+   * placed 60 s after the previous one and marked. */
+  const real = bursts.length > 0 && boots.every((bt) => bt.first_ms === null || bt.wall);
+  const tx = real
+    ? (boot, ms) => boots[boot].wall(ms) / 1000
+    : (boot, ms) => offsets[boot] + ms / 1000;
+  const offsets = [];
   const xs = [], X = [], Y = [], Z = [], M = [], reboots = [];
-  let offset = 0, prevEnd = null;
+  let prevEnd = null;
   for (let bi = 0; bi < bursts.length; bi++) {
     const b = bursts[bi];
-    const t0 = sampleTime(b, 0);
-    if (bi > 0 && b.boot !== bursts[bi - 1].boot) {
-      reboots.push(prevEnd + 25);
-      offset = prevEnd + 60 - t0;
+    if (offsets[b.boot] === undefined) {
+      offsets[b.boot] = prevEnd === null ? 0 : prevEnd + 60 - sampleTime(b, 0);
+      if (prevEnd !== null) reboots.push(real ? boots[b.boot].wall(0) / 1000 : prevEnd + 25);
     }
     const s = b.samples;
     const k = b.mg * unit.f;
     for (let i = 0; i < b.n; i++) {
       /* Record timestamps are only good to ~80 ms, so the next record can start
        * a hair before this one's last sample: keep x strictly increasing. */
-      let t = offset + sampleTime(b, i);
+      let t = tx(b.boot, b.timestamp_ms + i * b.period_ms);
       if (xs.length && t <= xs[xs.length - 1]) t = xs[xs.length - 1] + 0.001;
       xs.push(t);
       const x = s[i * 3], y = s[i * 3 + 1], z = s[i * 3 + 2];
@@ -913,6 +1028,9 @@ function devDrawChart(bursts, g, unit) {
   const el = $("chart");
   if (!xs.length) { $("chartNote").hidden = true; $("panRow").hidden = true; return; }
   devXRange = [xs[0], xs[xs.length - 1]];
+  /* Where the time syncs happened, on the same x as the data */
+  const syncXs = syncs.filter((sy) => real || offsets[sy.boot] !== undefined)
+    .map((sy) => real ? sy.unix_ms / 1000 : tx(sy.boot, sy.uptime_ms));
 
   const css = getComputedStyle(document.documentElement);
   const c = (n) => css.getPropertyValue(n).trim();
@@ -927,33 +1045,42 @@ function devDrawChart(bursts, g, unit) {
   const opts = {
     width: w,
     height: w >= 700 ? clamp(w * 0.42, 300, 520) : clamp(w * 0.6, 240, 360),
-    scales: { x: { time: false } },
+    scales: { x: { time: real } },
     series: [
-      { label: "t (s)", value: (u, v) => (v == null ? "–" : v.toFixed(2)) },
+      real ? { label: "time", value: (u, v) => (v == null ? "–" : fmtClock(v * 1000)) }
+           : { label: "t (s)", value: (u, v) => (v == null ? "–" : v.toFixed(2)) },
       { label: `x ${unit.label}`, stroke: c("--c-x"), width: 1, value: fmt },
       { label: `y ${unit.label}`, stroke: c("--c-y"), width: 1, value: fmt },
       { label: `z ${unit.label}`, stroke: c("--c-z"), width: 1, value: fmt },
       { label: `|a| ${unit.label}`, stroke: c("--c-mag"), width: 1, value: fmt },
     ],
-    axes: [axis("time (s)"), axis(unit.label)],
+    axes: [axis(real ? "time" : "time (s)"), axis(unit.label)],
     cursor: { drag: { x: true, y: false } },
     hooks: {
       /* uPlot's own drag-to-zoom changes the scale: keep the slider in step */
       setScale: [(u, key) => { if (key === "x") syncView(u.scales.x.min, u.scales.x.max); }],
       draw: [(u) => {
-        const ctx = u.ctx;
-        ctx.save();
-        ctx.strokeStyle = c("--danger");
-        ctx.lineWidth = 1.5 * devicePixelRatio;
-        ctx.setLineDash([6 * devicePixelRatio, 4 * devicePixelRatio]);
-        for (const r of reboots) {
-          const px = u.valToPos(r, "x", true);
-          if (px < u.bbox.left || px > u.bbox.left + u.bbox.width) continue;
+        /* Dashed red: reboots. Dotted blue with a "sync" label: time syncs. */
+        const ctx = u.ctx, dpr = devicePixelRatio;
+        const vline = (x, color, dash, label) => {
+          const px = u.valToPos(x, "x", true);
+          if (px < u.bbox.left || px > u.bbox.left + u.bbox.width) return;
+          ctx.strokeStyle = color;
+          ctx.setLineDash(dash.map((d) => d * dpr));
           ctx.beginPath();
           ctx.moveTo(px, u.bbox.top);
           ctx.lineTo(px, u.bbox.top + u.bbox.height);
           ctx.stroke();
-        }
+          if (label) {
+            ctx.fillStyle = color;
+            ctx.font = `${11 * dpr}px system-ui, sans-serif`;
+            ctx.fillText(label, px + 3 * dpr, u.bbox.top + 12 * dpr);
+          }
+        };
+        ctx.save();
+        ctx.lineWidth = 1.5 * dpr;
+        for (const r of reboots) vline(r, c("--danger"), [6, 4], null);
+        for (const x of syncXs) vline(x, c("--accent"), [2, 3], "sync");
         ctx.restore();
       }],
     },
@@ -1107,7 +1234,8 @@ function devCsv() {
   const g = Number($("devRange").value);
   const dp = unit.dp + 1;
   const u = unit.csv;
-  const lines = [`boot,seq,sample,t_s,x_${u},y_${u},z_${u},lost_before`];
+  const lines = [`boot,seq,sample,t_s,clock_utc,x_${u},y_${u},z_${u},lost_before`];
+  const bootInfo = devDecoded.boots;
   for (const b of devDecoded.bursts) {
     const s = b.samples;
     const k = b.mg * unit.f;
@@ -1116,7 +1244,9 @@ function devCsv() {
     for (let i = 0; i < b.n; i++) {
       const t = sampleTime(b, i).toFixed(2);
       const x = s[i * 3], y = s[i * 3 + 1], z = s[i * 3 + 2];
-      lines.push(`${b.boot},${b.sequence},${i},${t},${(x * k).toFixed(dp)},${(y * k).toFixed(dp)},${(z * k).toFixed(dp)},${i === 0 ? lost : ""}`);
+      const wall = wallMs(bootInfo, b.boot, b.timestamp_ms + i * b.period_ms);
+      const clock = wall === null ? "" : new Date(Math.round(wall)).toISOString();
+      lines.push(`${b.boot},${b.sequence},${i},${t},${clock},${(x * k).toFixed(dp)},${(y * k).toFixed(dp)},${(z * k).toFixed(dp)},${i === 0 ? lost : ""}`);
     }
   }
   const base = (devSource.label.match(/BLE_TAG[^ )]*?(?=\.bin|\)|$)/) || ["BLE_TAG"])[0].replace(/\.bin$/, "");
