@@ -644,7 +644,10 @@ async function deleteLog() {
     if (r.status === 0) {
       log(`Reset ACK: OK, log now ${r.used} bytes`);
       downloadedThisConnection = false;
-      setStatus("Log deleted. The tag has started a new session.", "ok");
+      /* The wipe also erased the sync record written at connect: give the
+       * tag the time again, so the new log starts with one. */
+      await syncTime();
+      setStatus("Log deleted. The tag has started a new session (clock synced).", "ok");
     } else {
       log(`Reset ACK: error ${r.status}`);
       setStatus(`The tag couldn't clear its log (error ${r.status}).`, "err");
