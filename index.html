@@ -110,7 +110,7 @@
   .stat .k { color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
   .stat .v { font-variant-numeric: tabular-nums; font-weight: 600; }
 
-  .header-info { margin-top: 10px; font-size: 0.9rem; color: var(--muted); }
+  .header-info { margin-top: 10px; font-size: 0.9rem; color: var(--muted); white-space: pre-line; }
   .save-again { margin-top: 10px; font-size: 0.9rem; }
   .save-again a { color: var(--accent); }
 
@@ -278,6 +278,10 @@ const TIME_UUID     = "12345678-1234-5678-1234-56789abcdefa";   // write i64 LE 
 const SETTING_RESET_LOG = 5;
 const RESET_LOG_MAGIC   = 0x01;
 const DATALOG_MAGIC     = 0xCAFEBABE;
+/* The tag's log partition (storage_partition in the board DTS: 1012 KB). The
+ * last 16 bytes are always kept for the end marker. Change both together. */
+const LOG_CAPACITY = 1012 * 1024;
+const LOG_USABLE   = LOG_CAPACITY - 16;
 
 /* There is no end-of-log marker in the download, so it's done when the tag
  * stops sending for IDLE_MS. */
@@ -505,9 +509,43 @@ function showLogHeader(data) {
     const session = dv.getUint8(15);
     const reset = dv.getUint32(8, true);
     el.textContent = `Log header: session ${session}, resumed after ${boot} reboot${boot === 1 ? "" : "s"}, ` +
-                     `reset cause 0x${reset.toString(16)}, ${fmtKB(data.length - 16)} of bursts.`;
+                     `reset cause 0x${reset.toString(16)}, ${fmtKB(data.length - 16)} of records.\n` +
+                     describeMemory(data);
   }
   el.hidden = false;
+}
+
+/* How full the tag's log is (the download is the whole log), and roughly how
+ * long the rest lasts at the rate of the most recent data. */
+function describeMemory(data) {
+  const used = data.length;
+  const free = Math.max(0, LOG_USABLE - used);
+  let text = `Memory: ${fmtKB(used)} of ${fmtKB(LOG_CAPACITY)} used (${(100 * used / LOG_USABLE).toFixed(0)}%), ` +
+             `${fmtKB(free)} free`;
+  if (free === 0) return text + ": the log is FULL, the tag is no longer recording.";
+  const rate = recentLogRate(data);
+  if (rate) {
+    text += `, about ${fmtDur(free / rate)} more at the recent ${rate.toFixed(0)} B/s ` +
+            `(a still tag fills it more slowly, a moving one faster)`;
+  }
+  return text + ".";
+}
+
+/* Bytes per second the log grew by over the last 30 min of the newest boot
+ * (record sizes depend on movement), or null if there's too little data. */
+function recentLogRate(data) {
+  let d;
+  try { d = decodeLog(data); } catch (_) { return null; }
+  const last = d.bursts.length ? d.bursts[d.bursts.length - 1] : null;
+  if (!last) return null;
+  const inBoot = d.items.filter((it) => it.boot === last.boot);
+  const tEnd = last.timestamp_ms + last.n * last.period_ms;
+  const recent = inBoot.filter((it) => (it.kind === "sync" ? it.uptime_ms : it.timestamp_ms) >= tEnd - 30 * 60 * 1000);
+  const first = recent.find((it) => it.kind === "data");
+  if (!first) return null;
+  const secs = (tEnd - first.timestamp_ms) / 1000;
+  if (secs < 20) return null;
+  return recent.reduce((n, it) => n + (it.kind === "sync" ? 16 : it.length), 0) / secs;
 }
 
 function fileName(suffix = "") {
@@ -654,6 +692,10 @@ const SCALES = {
 const PERIOD_MS = 80;
 const OVERRUN = 0xFF;
 const TYPE_SYNC = 15;
+/* Drift is only worked out from syncs at least this far apart in one boot: a
+ * sync is only good to the BLE write delay (up to a few hundred ms), which over
+ * minutes looks like hundreds of ppm. Over an hour it's < ~100 ppm of noise. */
+const DRIFT_MIN_SPAN_MS = 3600 * 1000;
 /* Time of sample i in a record, in s: the first is at the timestamp */
 function sampleTime(b, i) { return (b.timestamp_ms + i * b.period_ms) / 1000; }
 const BURST_HEADER_SIZE = 14;
@@ -762,8 +804,8 @@ function decodeLog(bytes) {
   }
 
   /* Per boot: its data span and its syncs. With one sync, real time is
-   * unix + (t - uptime); with two or more, the first and last also give the
-   * tag clock's drift, so times in between and around are corrected for it. */
+   * unix + (t - uptime); with two or more at least an hour apart, the first and
+   * last also give the tag clock's drift, so times are corrected for it. */
   const boots = [];
   for (let k = 0; k <= boot; k++) boots.push({ boot: k, syncs: [], first_ms: null, last_ms: null });
   for (const b of bursts) {
@@ -776,9 +818,18 @@ function decodeLog(bytes) {
     const ss = bt.syncs.slice().sort((a, b) => a.uptime_ms - b.uptime_ms);
     if (!ss.length) { bt.wall = null; continue; }
     const a = ss[0], z = ss[ss.length - 1];
-    const rate = z.uptime_ms > a.uptime_ms ? (z.unix_ms - a.unix_ms) / (z.uptime_ms - a.uptime_ms) : 1;
-    bt.drift_ppm = ss.length > 1 ? (rate - 1) * 1e6 : null;
-    bt.wall = (t) => a.unix_ms + (t - a.uptime_ms) * rate;   /* uptime ms -> Unix ms */
+    if (z.uptime_ms - a.uptime_ms >= DRIFT_MIN_SPAN_MS) {
+      /* Far enough apart that the write delay is small next to the drift */
+      const rate = (z.unix_ms - a.unix_ms) / (z.uptime_ms - a.uptime_ms);
+      bt.drift_ppm = (rate - 1) * 1e6;
+      bt.wall = (t) => a.unix_ms + (t - a.uptime_ms) * rate;   /* uptime ms -> Unix ms */
+    } else {
+      /* Too close together to see drift: each sync's offset differs by the BLE
+       * write delay (tens to a few hundred ms), so use their average */
+      const off = ss.reduce((n, sy) => n + (sy.unix_ms - sy.uptime_ms), 0) / ss.length;
+      bt.drift_ppm = null;
+      bt.wall = (t) => off + t;
+    }
   }
   return { header, bursts, syncs, items, boots, notes };
 }
