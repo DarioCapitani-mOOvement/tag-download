@@ -1023,11 +1023,44 @@ function fmtDur(s) {
 }
 
 /* One line per boot: when it ran (real time if synced), and how long the tag
- * was off between two synced boots */
+ * was off between two synced boots.
+ *
+ * Off time works across unsynced boots too, from the last sync before them to
+ * the next one after: the real time between the end of the earlier synced
+ * boot and the switch-on of the later one is known, and every boot in between
+ * ran for as long as its uptime says (power-on at 0 to its last sample), so
+ * the rest of that time the tag was off. How it splits over the separate gaps
+ * isn't known then, only the total. Each boot's end is its last sample, so the
+ * off time can be up to a record (~2 s) per reboot too long; a boot too short
+ * to log anything doesn't show at all and counts as off. */
 function describeBoots(boots, syncs) {
   if (!boots.length) return "";
   const lines = [syncs.length ? `Time syncs: ${syncs.length}` : "No time syncs in this log: times are seconds since each boot"];
+  /* uptime (ms) at which a boot's data ends: its last sample, or for a boot
+   * with only sync records, its last sync */
+  const endMs = (bt) => bt.last_ms !== null ? bt.last_ms
+    : bt.syncs.length ? Math.max(...bt.syncs.map((sy) => sy.uptime_ms)) : 0;
+  /* Off time before each synced boot, from the synced boot before it */
+  const offBefore = {};
+  let prev = null;
   boots.forEach((bt, k) => {
+    if (!bt.wall) return;
+    if (prev !== null) {
+      const a = boots[prev];
+      const between = boots.slice(prev + 1, k);
+      const onBetween = between.reduce((n, b) => n + endMs(b), 0);
+      const off = Math.max(0, bt.wall(0) - a.wall(endMs(a)) - onBetween) / 1000;
+      offBefore[k] = between.length === 0
+        ? `  off for about ${fmtDur(off)} before boot ${k}`
+        : `  off for about ${fmtDur(off)} in total between boot ${prev} and boot ${k}, over ${between.length + 1} ` +
+          `power-offs/reboots (boot${between.length > 1 ? "s" : ""} ${prev + 1}` +
+          `${between.length > 1 ? `–${k - 1}` : ""} not synced, ran ${fmtDur(onBetween / 1000)} in between; ` +
+          `how the off time splits over the gaps is unknown)`;
+    }
+    prev = k;
+  });
+  boots.forEach((bt, k) => {
+    if (offBefore[k]) lines.push(offBefore[k]);
     const span = bt.first_ms === null ? null : (bt.last_ms - bt.first_ms) / 1000;
     if (bt.wall) {
       const on = bt.wall(0);
@@ -1036,10 +1069,6 @@ function describeBoots(boots, syncs) {
         `, ${bt.syncs.length} sync(s)` + (bt.drift_ppm != null ? `, tag clock ${bt.drift_ppm >= 0 ? "+" : ""}${bt.drift_ppm.toFixed(0)} ppm` : ""));
     } else {
       lines.push(`Boot ${k}: not synced` + (span !== null ? `, ${fmtDur(span)} of data` : ", no data"));
-    }
-    const next = boots[k + 1];
-    if (next && bt.wall && next.wall && bt.last_ms !== null) {
-      lines.push(`  off for about ${fmtDur((next.wall(0) - bt.wall(bt.last_ms)) / 1000)} before boot ${k + 1}`);
     }
   });
   return lines.join("\n");
