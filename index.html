@@ -671,12 +671,14 @@ async function deleteLog() {
  * Log header 16 B: u32 magic, u32 timestamp s, u32 reset_cause, u16 boot_count,
  * u8 version, u8 session. Then records, one per LIS2DW12 FIFO batch: 14-byte
  * header (u32 timestamp = ms since boot when the FIRST sample was taken,
- * u16 sequence, u16 length, u16 widths wx|wy<<4|wz<<8|scale<<12,
+ * u16 sequence, u16 length, u16 widths wx|wy<<4|wz<<8|type<<12,
  * u8 failed_reads = samples lost right before this record (0xFF: FIFO overrun,
  * count unknown), u8 failed_writes, u8 restarted, u8 num_samples), an MSB-first
  * bitstream (first sample x,y,z as 16 bits each, then num_samples-1 zigzag
- * 12-bit-wrap deltas per axis at wx/wy/wz bits), 0xFF padding to a multiple
- * of 16. Samples are 80 ms apart (12.5 Hz); scale 0-3 = +-2/4/8/16 g.
+ * deltas per axis at wx/wy/wz bits, wrapped at 12 or 14 bits), 0xFF padding to
+ * a multiple of 16. Samples are 80 ms apart (12.5 Hz). Type: bits 13:12 the
+ * scale (0-3 = +-2/4/8/16 g), bit 14 the resolution (0 = 12-bit low-power,
+ * 1 = 14-bit high-performance, a quarter of the mg per count), so 0-7 is data.
  * Type 15 in the top 4 bits of widths is a 16-byte sync record instead: u32
  * uptime ms, u16 0xFFFF, u16 length 16, u16 0xF000, u48 Unix time in ms, both
  * taken when a client set the time. It gives that boot's records real time.
@@ -684,8 +686,8 @@ async function deleteLog() {
 // DECODER-BEGIN
 const END_MARKER = [0xF0, 0x0D, 0xBA, 0xBE, 0xF0, 0x0D, 0xBA, 0xBE,
                     0xF0, 0x0D, 0xBA, 0xBE, 0xF0, 0x0D, 0xBA, 0xBE];
-/* Scale (top 4 bits of widths): range in g and mg per count. Anything else is
- * a record layout this page doesn't know. */
+/* Scale (bits 13:12 of widths): range in g and mg per count at 12 bits. */
+const TYPE_FLAG_14BIT = 0x4;   /* bit 14 of widths: 14-bit record, mg per count / 4 */
 const SCALES = {
   0: { g: 2,  mg: 0.976 },
   1: { g: 4,  mg: 1.952 },
@@ -703,9 +705,10 @@ const DRIFT_MIN_SPAN_MS = 3600 * 1000;
 function sampleTime(b, i) { return (b.timestamp_ms + i * b.period_ms) / 1000; }
 const BURST_HEADER_SIZE = 14;
 
-function wrap12(v) { return ((v + 2048) & 0xFFF) - 2048; }
+/* Keep the low `bits` bits, sign-extended: the encoder's 12- or 14-bit wrap */
+function wrapBits(v, bits) { const half = 1 << (bits - 1); return ((v + half) & ((1 << bits) - 1)) - half; }
 
-function decodeBurst(bytes, start, w, n) {
+function decodeBurst(bytes, start, w, n, bits = 12) {
   let pos = 0;                                   /* bit position from start */
   const get = (width) => {
     let v = 0;
@@ -725,7 +728,7 @@ function decodeBurst(bytes, start, w, n) {
     for (let a = 0; a < 3; a++) {
       const u = get(w[a]);
       const d = (u >>> 1) ^ -(u & 1);            /* un-zigzag */
-      s[i * 3 + a] = wrap12(s[(i - 1) * 3 + a] + d);
+      s[i * 3 + a] = wrapBits(s[(i - 1) * 3 + a] + d, bits);
     }
   }
   return s;
@@ -785,8 +788,10 @@ function decodeLog(bytes) {
       continue;
     }
     const w = [widths & 0xF, (widths >> 4) & 0xF, (widths >> 8) & 0xF];
-    const scale = widths >> 12, sc = SCALES[scale];
-    if (!sc) { notes.push(`record seq ${seq} at offset ${off} has unknown scale/layout ${scale}, stopped`); break; }
+    const type = widths >> 12;
+    if (type > 7) { notes.push(`record seq ${seq} at offset ${off} has unknown type ${type}, stopped`); break; }
+    const scale = type & 0x3, sc = SCALES[scale];
+    const bits = (type & TYPE_FLAG_14BIT) ? 14 : 12;
     const n = dv.getUint8(off + 13);
     if (n === 0) { notes.push(`record seq ${seq} at offset ${off} has 0 samples, skipped`); off += length; continue; }
     const need = BURST_HEADER_SIZE + Math.ceil((48 + (n - 1) * (w[0] + w[1] + w[2])) / 8);
@@ -796,10 +801,10 @@ function decodeLog(bytes) {
     const restarted = dv.getUint8(off + 12) === 0xFF;
     const b = {
       kind: "data", offset: off, timestamp_ms: ts, sequence: seq, length, widths: w,
-      scale, g: sc.g, n, period_ms: PERIOD_MS, mg: sc.mg,
+      scale, g: sc.g, bits, n, period_ms: PERIOD_MS, mg: bits === 14 ? sc.mg / 4 : sc.mg,
       failed_reads: dv.getUint8(off + 10), failed_writes: dv.getUint8(off + 11),
       restarted, boot: bootOf(ts, restarted),
-      samples: decodeBurst(bytes, off + BURST_HEADER_SIZE, w, n),
+      samples: decodeBurst(bytes, off + BURST_HEADER_SIZE, w, n, bits),
     };
     dataInBoot++;
     bursts.push(b); items.push(b);
@@ -843,13 +848,14 @@ function wallMs(boots, boot, t) { const bt = boots[boot]; return bt && bt.wall ?
 
 /* What the log says about the range, for the summary and file names */
 function describeRange(bursts) {
-  const gs = [...new Set(bursts.map((b) => b.g))].sort((a, b) => a - b);
-  const text = gs.map((g) => {
-    const mg = SCALES[Object.keys(SCALES).find((k) => SCALES[k].g === g)].mg;
-    return `LIS2DW12 ±${g} g (from the log) → ${mg.toFixed(3)} mg (${(mg * UNITS.ms2.f).toFixed(4)} m/s²) per count, ` +
-      `${PERIOD_MS} ms between samples`;
-  }).join("\n");
-  return { text, tag: gs.length === 1 ? `${gs[0]}g` : "mixed" };
+  const kinds = [...new Map(bursts.map((b) => [`${b.g}/${b.bits}`, b])).values()]
+    .sort((a, b) => a.g - b.g || a.bits - b.bits);
+  const text = kinds.map((b) =>
+    `LIS2DW12 ±${b.g} g, ${b.bits}-bit (${b.bits === 14 ? "high-performance" : "low-power"}, from the log) → ` +
+    `${b.mg.toFixed(3)} mg (${(b.mg * UNITS.ms2.f).toFixed(4)} m/s²) per count, ${PERIOD_MS} ms between samples`).join("\n");
+  const gs = [...new Set(bursts.map((b) => b.g))];
+  const hr = bursts.some((b) => b.bits === 14) ? "_14bit" : "";
+  return { text, tag: gs.length === 1 ? `${gs[0]}g${hr}` : "mixed" };
 }
 
 /* Display units: factor from mg. 1 g = 9.80665 m/s^2 (standard gravity). */
@@ -970,7 +976,7 @@ async function devRender() {
   const range = describeRange(bursts);
   /* Every record carries its range: the menu just shows it, locked */
   $("devRange").disabled = bursts.length > 0;
-  if (bursts.length && range.tag !== "mixed") $("devRange").value = range.tag.replace("g", "");
+  if (bursts.length && range.tag !== "mixed") $("devRange").value = String(parseInt(range.tag, 10));
   sum.textContent =
     `Log header: session ${header.session}, boot_count ${header.boot_count}, started at ${header.timestamp} s uptime, ` +
     `reset cause 0x${header.reset_cause.toString(16)}\n` +
