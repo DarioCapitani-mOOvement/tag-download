@@ -114,6 +114,18 @@
   .save-again { margin-top: 10px; font-size: 0.9rem; }
   .save-again a { color: var(--accent); }
 
+  .board-labels { margin-bottom: 12px; }
+  .board-labels textarea {
+    width: 100%; min-height: 140px; margin-top: 8px; padding: 8px 10px;
+    background: var(--mono-bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .board-labels .hint { color: var(--muted); font-size: 0.85rem; margin: 6px 0 0; }
+  .board-labels .row { display: flex; gap: 10px; margin-top: 8px; }
+  .board-labels .row button { width: auto; padding: 8px 14px; }
+  .board-labels .saved { color: var(--muted); font-size: 0.85rem; align-self: center; }
+
   details { margin-top: 4px; }
   summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
   #log {
@@ -201,6 +213,19 @@
     <div class="header-info" id="headerInfo" hidden></div>
     <div class="save-again" id="saveAgain" hidden></div>
   </div>
+
+  <details class="board-labels" id="boardLabels">
+    <summary>Board numbers</summary>
+    <p class="hint">One tag per line: its MAC, then the board number, then an optional note,
+      e.g. <code>E70B03DA6073 8 16g 14-bit</code>. Lines like
+      <code>BLE_TAG#E70B03DA6073 16g 14 bit : 8 : 2.92v</code> also work. Saved in this
+      browser only.</p>
+    <textarea id="boardText" spellcheck="false" autocomplete="off"></textarea>
+    <div class="row">
+      <button id="btnBoardSave">Save</button>
+      <span class="saved" id="boardSaved"></span>
+    </div>
+  </details>
 
   <details>
     <summary>Activity log</summary>
@@ -324,6 +349,56 @@ function updateButtons() {
   $("btnDisconnect").disabled = busy || !connected;
 }
 
+/* ---- Board numbers ------------------------------------------------------- */
+/* MAC -> { board, note }, typed or pasted in once and kept in this browser's
+ * storage (not in the page: this repo is public). */
+const BOARD_KEY = "boardLabels";
+
+function parseBoardLabels(text) {
+  const map = {};
+  for (const line of text.split("\n")) {
+    const m = line.match(/[0-9A-Fa-f]{12}/);
+    if (!m) continue;
+    const mac = m[0].toUpperCase();
+    const rest = line.slice(m.index + 12).trim();
+    let board = "", note = "";
+    const colon = rest.match(/^(.*?):\s*([^:\s][^:]*?)\s*(?::|$)/);
+    if (colon) {                          /* "16g 14 bit : 8 : 2.92v" */
+      note = colon[1].trim();
+      board = colon[2].trim();
+    } else {                              /* "8 16g 14-bit" */
+      const parts = rest.split(/\s+/);
+      board = parts.shift() || "";
+      note = parts.join(" ");
+    }
+    if (board) map[mac] = { board, note: note.replace(/\s+/g, " ") };
+  }
+  return map;
+}
+
+function boardText() { return store(BOARD_KEY) || ""; }
+
+function boardLabel(name) {
+  const mac = tagNumber(name).toUpperCase();
+  return mac ? parseBoardLabels(boardText())[mac] : undefined;
+}
+
+function initBoardLabels() {
+  const text = boardText();
+  $("boardText").value = text;
+  const n = Object.keys(parseBoardLabels(text)).length;
+  $("boardSaved").textContent = n ? `${n} board(s) saved` : "";
+  $("btnBoardSave").addEventListener("click", () => {
+    const t = $("boardText").value;
+    store(BOARD_KEY, t);
+    const map = parseBoardLabels(t);
+    const macs = Object.keys(map);
+    $("boardSaved").textContent = `${macs.length} board(s) saved`;
+    log(`Board numbers saved: ${macs.map(m => `${m}=${map[m].board}`).join(", ") || "none"}`);
+    showTag();
+  });
+}
+
 function showTag() {
   if (!device) {
     $("tagName").textContent = "No tag connected";
@@ -332,8 +407,14 @@ function showTag() {
   }
   const name = device.name || "(no name)";
   const num = tagNumber(name);
-  $("tagName").textContent = name;
-  $("tagNum").textContent = num ? `Tag #${num}` : "no tag number";
+  const label = boardLabel(name);
+  if (label) {
+    $("tagName").textContent = `${name} | ${label.board}`;
+    $("tagNum").textContent = label.note || `Board ${label.board}`;
+  } else {
+    $("tagName").textContent = name;
+    $("tagNum").textContent = num ? "no board number" : "no tag number";
+  }
 }
 
 function fmtKB(n) { return (n / 1024).toFixed(1) + " KB"; }
@@ -349,7 +430,8 @@ async function connect() {
     });
     device.addEventListener("gattserverdisconnected", onDisconnected);
     showTag();
-    log(`Selected ${device.name}`);
+    const label = boardLabel(device.name);
+    log(`Selected ${device.name}${label ? ` (board ${label.board})` : ""}`);
 
     setStatus("Connecting…");
     let server;
@@ -1351,6 +1433,7 @@ $("btnConnect").addEventListener("click", connect);
 $("btnDownload").addEventListener("click", download);
 $("btnDelete").addEventListener("click", deleteLog);
 $("btnDisconnect").addEventListener("click", disconnect);
+initBoardLabels();
 
 $("devMode").addEventListener("change", (e) => setDevMode(e.target.checked));
 $("devRange").addEventListener("change", () => {
